@@ -7,7 +7,7 @@ import {
   ListToolsRequestSchema,
   Tool,
 } from '@modelcontextprotocol/sdk/types.js';
-import { chromium } from 'playwright';
+import { chromium, type APIRequestContext, type BrowserContext } from 'playwright';
 import { z } from 'zod';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -16,7 +16,7 @@ import 'dotenv/config';
 
 // 名称一貫性
 const SERVER_NAME = process.env.MCP_NAME ?? 'note-post-mcp';
-const SERVER_VERSION = '1.0.0';
+const SERVER_VERSION = '1.1.0';
 
 // 環境変数デフォルト
 const DEFAULT_STATE_PATH = process.env.NOTE_POST_MCP_STATE_PATH ?? 
@@ -589,6 +589,381 @@ async function postToNote(params: {
   }
 }
 
+// ============================================================
+// note.com 内部API ヘルパー
+// ============================================================
+
+// 認証済みの BrowserContext を用意して処理を実行するラッパー
+async function withNoteContext<T>(
+  statePath: string,
+  timeout: number,
+  fn: (context: BrowserContext, api: APIRequestContext) => Promise<T>
+): Promise<T> {
+  if (!fs.existsSync(statePath)) {
+    throw new Error(`State file not found: ${statePath}. Please login first.`);
+  }
+
+  const browser = await chromium.launch({
+    headless: true,
+    args: ['--lang=ja-JP'],
+  });
+
+  try {
+    const context = await browser.newContext({
+      storageState: statePath,
+      locale: 'ja-JP',
+      userAgent:
+        'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 ' +
+        '(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+      extraHTTPHeaders: {
+        Referer: 'https://note.com/',
+        Origin: 'https://note.com',
+        Accept: 'application/json, text/plain, */*',
+      },
+    });
+    context.setDefaultTimeout(timeout);
+
+    try {
+      return await fn(context, context.request);
+    } finally {
+      await context.close();
+    }
+  } finally {
+    await browser.close();
+  }
+}
+
+// JSON を取得するヘルパー
+async function fetchNoteJson(api: APIRequestContext, url: string): Promise<any> {
+  const response = await api.get(url);
+  if (!response.ok()) {
+    const body = await response.text().catch(() => '');
+    throw new Error(
+      `note API request failed: ${url} (${response.status()}) ${body.slice(0, 200)}`
+    );
+  }
+  return await response.json();
+}
+
+// note URL から記事 key を抽出
+function extractNoteKey(keyOrUrl: string): string {
+  const trimmed = keyOrUrl.trim();
+  // URLの場合 (https://note.com/user/n/nXXXXXX)
+  const urlMatch = trimmed.match(/\/n\/([a-zA-Z0-9]+)/);
+  if (urlMatch) return urlMatch[1];
+  // key の場合 (nXXXXXX など)
+  return trimmed;
+}
+
+// ログイン中ユーザーの urlname を note.com の __NUXT__ state から自動検出
+async function detectUrlname(context: BrowserContext): Promise<string | null> {
+  const page = await context.newPage();
+  try {
+    await page.goto('https://note.com/', { waitUntil: 'networkidle', timeout: 30000 });
+
+    const urlname = await page.evaluate(() => {
+      try {
+        const nuxt = (window as any).__NUXT__;
+        if (!nuxt?.state) return null;
+
+        // state.user または state.session にログイン中ユーザーが入っていることが多い
+        const candidates: any[] = [
+          nuxt.state.user,
+          nuxt.state.session,
+          nuxt.state.session?.user,
+          nuxt.state.user?.currentUser,
+          nuxt.state.user?.user,
+        ];
+        for (const c of candidates) {
+          if (c && typeof c === 'object' && typeof c.urlname === 'string' && c.urlname) {
+            return c.urlname;
+          }
+        }
+
+        // フォールバック: state を深く探索して urlname+nickname を持つオブジェクトを探す
+        const seen = new WeakSet();
+        function walk(obj: any, depth: number): string | null {
+          if (!obj || typeof obj !== 'object' || depth > 5) return null;
+          if (seen.has(obj)) return null;
+          seen.add(obj);
+          if (
+            typeof obj.urlname === 'string' &&
+            obj.urlname &&
+            typeof obj.nickname === 'string'
+          ) {
+            return obj.urlname;
+          }
+          for (const k of Object.keys(obj)) {
+            const found = walk(obj[k], depth + 1);
+            if (found) return found;
+          }
+          return null;
+        }
+        return walk(nuxt.state, 0);
+      } catch {
+        return null;
+      }
+    });
+
+    return urlname ?? null;
+  } catch (e) {
+    log('detectUrlname failed', { error: (e as Error).message });
+    return null;
+  } finally {
+    await page.close().catch(() => {});
+  }
+}
+
+// /api/v1/stats/pv を全ページ取得
+async function fetchAllPvStats(
+  api: APIRequestContext
+): Promise<Map<number, { read_count: number; like_count: number; comment_count: number }>> {
+  const map = new Map<number, { read_count: number; like_count: number; comment_count: number }>();
+  let page = 1;
+  const SAFETY_MAX_PAGES = 200;
+
+  for (let i = 0; i < SAFETY_MAX_PAGES; i++) {
+    const data = await fetchNoteJson(
+      api,
+      `https://note.com/api/v1/stats/pv?filter=all&page=${page}&sort=pv`
+    );
+    const stats = data?.data?.note_stats ?? [];
+    for (const s of stats) {
+      if (typeof s.id === 'number') {
+        map.set(s.id, {
+          read_count: s.read_count ?? 0,
+          like_count: s.like_count ?? 0,
+          comment_count: s.comment_count ?? 0,
+        });
+      }
+    }
+    // last_page は boolean (最終ページか) または number (総ページ数) のどちらかで返る
+    const lastPageField = data?.data?.last_page;
+    const isLastPage =
+      lastPageField === true ||
+      (typeof lastPageField === 'number' && page >= lastPageField) ||
+      stats.length === 0;
+    if (isLastPage) break;
+    page++;
+  }
+  return map;
+}
+
+// 自分の記事一覧を取得
+async function listMyNotes(params: {
+  urlname?: string;
+  statePath: string;
+  page?: number;
+  allPages?: boolean;
+  includeViews?: boolean;
+  timeout: number;
+}): Promise<{
+  success: boolean;
+  urlname: string;
+  count: number;
+  notes: Array<Record<string, unknown>>;
+}> {
+  const { statePath, page = 1, allPages = false, includeViews = false, timeout } = params;
+
+  return withNoteContext(statePath, timeout, async (context, api) => {
+    let urlname = params.urlname;
+    if (!urlname) {
+      const detected = await detectUrlname(context);
+      if (!detected) {
+        throw new Error(
+          'urlname を自動検出できませんでした。urlname パラメータを指定してください (例: https://note.com/<urlname>)'
+        );
+      }
+      urlname = detected;
+      log('Detected urlname', { urlname });
+    }
+
+    const notes: Array<Record<string, unknown>> = [];
+    let currentPage = page;
+    const SAFETY_MAX_PAGES = 200;
+
+    for (let i = 0; i < SAFETY_MAX_PAGES; i++) {
+      const data = await fetchNoteJson(
+        api,
+        `https://note.com/api/v2/creators/${encodeURIComponent(urlname)}/contents?kind=note&page=${currentPage}`
+      );
+      const contents: any[] = data?.data?.contents ?? [];
+      for (const n of contents) {
+        notes.push({
+          id: n.id,
+          key: n.key,
+          title: n.name,
+          url: n.noteUrl,
+          publish_at: n.publishAt,
+          like_count: n.likeCount,
+          comment_count: n.commentCount,
+          price: n.price,
+          status: n.status,
+          type: n.type,
+          thumbnail: n.eyecatch,
+          hashtags: Array.isArray(n.hashtags)
+            ? n.hashtags.map((h: any) => h?.hashtag?.name).filter(Boolean)
+            : [],
+        });
+      }
+      const isLastPage: boolean = data?.data?.isLastPage ?? true;
+      if (!allPages || isLastPage || contents.length === 0) break;
+      currentPage++;
+    }
+
+    if (includeViews) {
+      try {
+        const pvMap = await fetchAllPvStats(api);
+        for (const n of notes) {
+          const stats = pvMap.get(n.id as number);
+          if (stats) {
+            n.view_count = stats.read_count;
+          }
+        }
+      } catch (e) {
+        log('Failed to fetch view stats, continuing without', {
+          error: (e as Error).message,
+        });
+      }
+    }
+
+    return {
+      success: true,
+      urlname,
+      count: notes.length,
+      notes,
+    };
+  });
+}
+
+// 特定の記事の統計を取得
+async function getNoteStats(params: {
+  keyOrUrl: string;
+  statePath: string;
+  includeViews?: boolean;
+  timeout: number;
+}): Promise<{ success: boolean; note: Record<string, unknown> }> {
+  const { keyOrUrl, statePath, includeViews = false, timeout } = params;
+  const key = extractNoteKey(keyOrUrl);
+
+  return withNoteContext(statePath, timeout, async (_context, api) => {
+    const data = await fetchNoteJson(api, `https://note.com/api/v3/notes/${key}`);
+    const n = data?.data ?? {};
+
+    const result: Record<string, unknown> = {
+      id: n.id,
+      key: n.key,
+      title: n.name,
+      url: n.note_url,
+      description: n.description,
+      publish_at: n.publish_at,
+      created_at: n.created_at,
+      like_count: n.like_count,
+      anonymous_like_count: n.anonymous_like_count,
+      comment_count: n.comment_count,
+      share_total_count: n.note_share_total_count,
+      share_details: n.note_share_provider_details,
+      price: n.price,
+      is_limited: n.is_limited,
+      status: n.status,
+      type: n.type,
+      hashtags: Array.isArray(n.hashtag_notes)
+        ? n.hashtag_notes.map((h: any) => h?.hashtag?.name).filter(Boolean)
+        : [],
+      user: n.user
+        ? {
+            id: n.user.id,
+            urlname: n.user.urlname,
+            nickname: n.user.nickname,
+            follower_count: n.user.follower_count,
+            following_count: n.user.following_count,
+            note_count: n.user.note_count,
+          }
+        : null,
+    };
+
+    // 自分の記事の場合のみ view_count を追加取得可能
+    if (includeViews) {
+      try {
+        const pvMap = await fetchAllPvStats(api);
+        const stats = pvMap.get(n.id);
+        if (stats) {
+          result.view_count = stats.read_count;
+        } else {
+          result.view_count = null;
+        }
+      } catch (e) {
+        log('Failed to fetch view stats, continuing without', {
+          error: (e as Error).message,
+        });
+        result.view_count = null;
+      }
+    }
+
+    return { success: true, note: result };
+  });
+}
+
+// 特定の記事に「いいね(スキ)」したユーザー一覧を取得
+async function listNoteLikes(params: {
+  keyOrUrl: string;
+  statePath: string;
+  page?: number;
+  allPages?: boolean;
+  timeout: number;
+}): Promise<{
+  success: boolean;
+  note_key: string;
+  count: number;
+  likes: Array<Record<string, unknown>>;
+}> {
+  const { keyOrUrl, statePath, page = 1, allPages = false, timeout } = params;
+  const key = extractNoteKey(keyOrUrl);
+
+  return withNoteContext(statePath, timeout, async (_context, api) => {
+    const likes: Array<Record<string, unknown>> = [];
+    let currentPage = page;
+    const SAFETY_MAX_PAGES = 200;
+
+    for (let i = 0; i < SAFETY_MAX_PAGES; i++) {
+      const data = await fetchNoteJson(
+        api,
+        `https://note.com/api/v3/notes/${key}/likes?page=${currentPage}`
+      );
+      const pageLikes: any[] = data?.data?.likes ?? [];
+      if (pageLikes.length === 0) break;
+
+      for (const l of pageLikes) {
+        const u = l?.user ?? {};
+        likes.push({
+          liked_at: l?.created_at,
+          user: {
+            id: u.id,
+            urlname: u.urlname,
+            nickname: u.nickname,
+            profile_url: u.urlname ? `https://note.com/${u.urlname}` : null,
+            profile_image: u.user_profile_image_path,
+            profile: u.profile,
+            follower_count: u.follower_count,
+            following_count: u.following_count,
+            note_count: u.note_count,
+          },
+        });
+      }
+
+      if (!allPages) break;
+      currentPage++;
+    }
+
+    return {
+      success: true,
+      note_key: key,
+      count: likes.length,
+      likes,
+    };
+  });
+}
+
 // Zodスキーマ定義
 const PublishNoteSchema = z.object({
   markdown_path: z.string().describe('Markdownファイルのパス（タイトル、本文、タグを含む）'),
@@ -603,6 +978,52 @@ const SaveDraftSchema = z.object({
   thumbnail_path: z.string().optional().describe('サムネイル画像のパス（オプション）'),
   state_path: z.string().optional().describe(`note.comの認証状態ファイルのパス（デフォルト: ${DEFAULT_STATE_PATH}）`),
   screenshot_dir: z.string().optional().describe('スクリーンショット保存ディレクトリ（オプション）'),
+  timeout: z.number().optional().describe(`タイムアウト（ミリ秒、デフォルト: ${DEFAULT_TIMEOUT}）`),
+});
+
+const ListMyNotesSchema = z.object({
+  urlname: z
+    .string()
+    .optional()
+    .describe('自分の note.com ユーザー名 (https://note.com/<urlname>)。省略時は自動検出を試みます'),
+  page: z.number().optional().describe('取得開始ページ (デフォルト: 1)'),
+  all_pages: z.boolean().optional().describe('全ページを取得するか (デフォルト: false)'),
+  include_views: z
+    .boolean()
+    .optional()
+    .describe('閲覧数 (view_count) を含めるか (要認証。デフォルト: false)'),
+  state_path: z
+    .string()
+    .optional()
+    .describe(`note.comの認証状態ファイルのパス（デフォルト: ${DEFAULT_STATE_PATH}）`),
+  timeout: z.number().optional().describe(`タイムアウト（ミリ秒、デフォルト: ${DEFAULT_TIMEOUT}）`),
+});
+
+const GetNoteStatsSchema = z.object({
+  note: z
+    .string()
+    .describe('記事の key (例: n04b99fa6a237) または note URL (https://note.com/.../n/nXXXX)'),
+  include_views: z
+    .boolean()
+    .optional()
+    .describe('閲覧数 (view_count) を含めるか。自分の記事のみ取得可能 (デフォルト: false)'),
+  state_path: z
+    .string()
+    .optional()
+    .describe(`note.comの認証状態ファイルのパス（デフォルト: ${DEFAULT_STATE_PATH}）`),
+  timeout: z.number().optional().describe(`タイムアウト（ミリ秒、デフォルト: ${DEFAULT_TIMEOUT}）`),
+});
+
+const ListNoteLikesSchema = z.object({
+  note: z
+    .string()
+    .describe('記事の key (例: n04b99fa6a237) または note URL (https://note.com/.../n/nXXXX)'),
+  page: z.number().optional().describe('取得開始ページ (デフォルト: 1)'),
+  all_pages: z.boolean().optional().describe('全ページを取得するか (デフォルト: false)'),
+  state_path: z
+    .string()
+    .optional()
+    .describe(`note.comの認証状態ファイルのパス（デフォルト: ${DEFAULT_STATE_PATH}）`),
   timeout: z.number().optional().describe(`タイムアウト（ミリ秒、デフォルト: ${DEFAULT_TIMEOUT}）`),
 });
 
@@ -668,6 +1089,101 @@ const TOOLS: Tool[] = [
       required: ['markdown_path'],
     },
   },
+  {
+    name: 'list_my_notes',
+    description:
+      '自分 (またはurlname指定ユーザー) の note.com 記事一覧を取得します。タイトル、URL、公開日、スキ数、コメント数、ハッシュタグなどを返します。include_views=true で自分の記事の閲覧数も取得可能です。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        urlname: {
+          type: 'string',
+          description:
+            '対象ユーザーの urlname (https://note.com/<urlname>)。省略時はログイン中ユーザーから自動検出を試みます',
+        },
+        page: {
+          type: 'number',
+          description: '取得開始ページ (デフォルト: 1)',
+        },
+        all_pages: {
+          type: 'boolean',
+          description: '全ページを取得するか (デフォルト: false)',
+        },
+        include_views: {
+          type: 'boolean',
+          description:
+            '閲覧数 (view_count) を含めるか。自分の記事のみダッシュボードAPIから取得可能 (デフォルト: false)',
+        },
+        state_path: {
+          type: 'string',
+          description: `note.comの認証状態ファイルのパス（デフォルト: ${DEFAULT_STATE_PATH}）`,
+        },
+        timeout: {
+          type: 'number',
+          description: `タイムアウト（ミリ秒、デフォルト: ${DEFAULT_TIMEOUT}）`,
+        },
+      },
+      required: [],
+    },
+  },
+  {
+    name: 'get_note_stats',
+    description:
+      '特定の note 記事の統計情報 (スキ数、コメント数、SNSシェア数、ハッシュタグ、著者情報など) を取得します。include_views=true にすると自分の記事に限り閲覧数も取得します。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        note: {
+          type: 'string',
+          description: '記事の key (例: n04b99fa6a237) または note URL',
+        },
+        include_views: {
+          type: 'boolean',
+          description: '閲覧数を含めるか。自分の記事のみ取得可能 (デフォルト: false)',
+        },
+        state_path: {
+          type: 'string',
+          description: `note.comの認証状態ファイルのパス（デフォルト: ${DEFAULT_STATE_PATH}）`,
+        },
+        timeout: {
+          type: 'number',
+          description: `タイムアウト（ミリ秒、デフォルト: ${DEFAULT_TIMEOUT}）`,
+        },
+      },
+      required: ['note'],
+    },
+  },
+  {
+    name: 'list_note_likes',
+    description:
+      '特定の note 記事にスキ (いいね) を付けたユーザー一覧を取得します。匿名スキは含まれません。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        note: {
+          type: 'string',
+          description: '記事の key (例: n04b99fa6a237) または note URL',
+        },
+        page: {
+          type: 'number',
+          description: '取得開始ページ (デフォルト: 1)',
+        },
+        all_pages: {
+          type: 'boolean',
+          description: '全ページを取得するか (デフォルト: false)',
+        },
+        state_path: {
+          type: 'string',
+          description: `note.comの認証状態ファイルのパス（デフォルト: ${DEFAULT_STATE_PATH}）`,
+        },
+        timeout: {
+          type: 'number',
+          description: `タイムアウト（ミリ秒、デフォルト: ${DEFAULT_TIMEOUT}）`,
+        },
+      },
+      required: ['note'],
+    },
+  },
 ];
 
 // MCPサーバーの初期化
@@ -722,6 +1238,63 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         screenshotDir: params.screenshot_dir,
         timeout: params.timeout,
         isPublic: false,
+      });
+      return {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify(result, null, 2),
+          },
+        ],
+      };
+    }
+
+    if (name === 'list_my_notes') {
+      const params = ListMyNotesSchema.parse(args);
+      const result = await listMyNotes({
+        urlname: params.urlname,
+        statePath: params.state_path ?? DEFAULT_STATE_PATH,
+        page: params.page,
+        allPages: params.all_pages,
+        includeViews: params.include_views,
+        timeout: params.timeout ?? DEFAULT_TIMEOUT,
+      });
+      return {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify(result, null, 2),
+          },
+        ],
+      };
+    }
+
+    if (name === 'get_note_stats') {
+      const params = GetNoteStatsSchema.parse(args);
+      const result = await getNoteStats({
+        keyOrUrl: params.note,
+        statePath: params.state_path ?? DEFAULT_STATE_PATH,
+        includeViews: params.include_views,
+        timeout: params.timeout ?? DEFAULT_TIMEOUT,
+      });
+      return {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify(result, null, 2),
+          },
+        ],
+      };
+    }
+
+    if (name === 'list_note_likes') {
+      const params = ListNoteLikesSchema.parse(args);
+      const result = await listNoteLikes({
+        keyOrUrl: params.note,
+        statePath: params.state_path ?? DEFAULT_STATE_PATH,
+        page: params.page,
+        allPages: params.all_pages,
+        timeout: params.timeout ?? DEFAULT_TIMEOUT,
       });
       return {
         content: [

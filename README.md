@@ -243,6 +243,53 @@ Saves a draft article to note.com from a Markdown file.
   - `screenshot` (string): Path to the screenshot
   - `message` (string): Success message
 
+### list_my_notes
+
+Lists the authenticated user's (or any specified user's) note.com articles using the internal `/api/v2/creators/{urlname}/contents` endpoint. When no `urlname` is provided, the logged-in user's `urlname` is auto-detected from the note.com home page's Nuxt state.
+
+- **Inputs**:
+  - `urlname` (string, optional): Target user's urlname (from `https://note.com/<urlname>`). Auto-detected when omitted.
+  - `page` (number, optional): Starting page number (default: 1)
+  - `all_pages` (boolean, optional): Fetch all pages (default: false)
+  - `include_views` (boolean, optional): Enrich with view counts from the authenticated dashboard stats endpoint (`/api/v1/stats/pv`). Only works for your own notes. Default: false.
+  - `state_path` (string, optional): Path to the note.com authentication state file
+  - `timeout` (number, optional): Timeout in milliseconds
+
+- **Outputs**: JSON object with:
+  - `success` (boolean)
+  - `urlname` (string): The urlname that was used
+  - `count` (number): Number of notes returned
+  - `notes` (array): Each element contains `id`, `key`, `title`, `url`, `publish_at`, `like_count`, `comment_count`, `price`, `status`, `type`, `thumbnail`, `hashtags`, and optionally `view_count`.
+
+### get_note_stats
+
+Returns detailed statistics for a single note using `/api/v3/notes/{key}`: like count (including anonymous likes), comment count, SNS share counts, hashtags, author info, and more. With `include_views=true` it cross-references `/api/v1/stats/pv` to attach your own note's view count.
+
+- **Inputs**:
+  - `note` (string, required): Note key (e.g. `n04b99fa6a237`) or a full note URL
+  - `include_views` (boolean, optional): Attach view count (own notes only, default: false)
+  - `state_path` (string, optional)
+  - `timeout` (number, optional)
+
+- **Outputs**: JSON object with `success` and a rich `note` object: `id`, `key`, `title`, `url`, `publish_at`, `created_at`, `like_count`, `anonymous_like_count`, `comment_count`, `share_total_count`, `share_details`, `price`, `is_limited`, `status`, `hashtags`, `user`, and optional `view_count`.
+
+### list_note_likes
+
+Lists users who liked ("スキ") a specific note via `/api/v3/notes/{key}/likes`. Anonymous likes (`anonymous_like_count`) are not included because note.com does not expose their user identities.
+
+- **Inputs**:
+  - `note` (string, required): Note key or a full note URL
+  - `page` (number, optional): Starting page number (default: 1)
+  - `all_pages` (boolean, optional): Fetch all pages (default: false)
+  - `state_path` (string, optional)
+  - `timeout` (number, optional)
+
+- **Outputs**: JSON object with:
+  - `success` (boolean)
+  - `note_key` (string)
+  - `count` (number)
+  - `likes` (array): Each element contains `liked_at` and a `user` object (`id`, `urlname`, `nickname`, `profile_url`, `profile_image`, `profile`, `follower_count`, `following_count`, `note_count`)
+
 ## Markdown File Format
 
 Your Markdown file should follow this format:
@@ -334,6 +381,42 @@ For saving a draft:
   "name": "save_draft",
   "arguments": {
     "markdown_path": "/path/to/draft.md"
+  }
+}
+```
+
+Listing your own notes with view counts:
+
+```json
+{
+  "name": "list_my_notes",
+  "arguments": {
+    "all_pages": true,
+    "include_views": true
+  }
+}
+```
+
+Fetching detailed stats for a single note:
+
+```json
+{
+  "name": "get_note_stats",
+  "arguments": {
+    "note": "https://note.com/yourname/n/n04b99fa6a237",
+    "include_views": true
+  }
+}
+```
+
+Listing users who liked a note:
+
+```json
+{
+  "name": "list_note_likes",
+  "arguments": {
+    "note": "n04b99fa6a237",
+    "all_pages": true
   }
 }
 ```
